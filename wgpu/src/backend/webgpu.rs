@@ -1358,6 +1358,8 @@ pub struct WebBindGroup {
 #[derive(Debug, Clone)]
 pub struct WebTextureView {
     pub(crate) inner: webgpu_sys::GpuTextureView,
+    /// The texture, if the view is the one a browser makes of it by default.
+    whole: Option<webgpu_sys::GpuTexture>,
     /// The view's texture, if wgpu created it.
     uses: Option<Use>,
     /// Unique identifier for this TextureView.
@@ -2317,11 +2319,19 @@ impl dispatch::DeviceInterface for WebDevice {
                 crate::BindingResource::TextureView(texture_view) => {
                     let texture_view = texture_view.inner.as_webgpu();
                     uses.extend(texture_view.uses.clone());
-                    let texture_view = &texture_view.inner;
-                    webgpu_sys::GpuBindGroupEntry::new_with_gpu_texture_view(
-                        binding.binding,
-                        texture_view,
-                    )
+                    // Safari keeps a note in a view for every encoder that used it, for as long
+                    // as the view lives: https://bugs.webkit.org/show_bug.cgi?id=329399.
+                    // It clears those of a texture.
+                    match &texture_view.whole {
+                        Some(texture) => webgpu_sys::GpuBindGroupEntry::new_with_gpu_texture(
+                            binding.binding,
+                            texture,
+                        ),
+                        None => webgpu_sys::GpuBindGroupEntry::new_with_gpu_texture_view(
+                            binding.binding,
+                            &texture_view.inner,
+                        ),
+                    }
                 }
                 crate::BindingResource::TextureViewArray(..) => {
                     panic!("Web backend does not support BINDING_INDEXING extension")
@@ -3110,8 +3120,29 @@ impl dispatch::TextureInterface for WebTexture {
 
         let view = self.inner.create_view_with_descriptor(&mapped).unwrap();
 
+        let (layers, levels) = (
+            self.inner.depth_or_array_layers(),
+            self.inner.mip_level_count(),
+        );
+        let (dimension, layers) = match self.inner.dimension() {
+            webgpu_sys::GpuTextureDimension::N1d => (wgt::TextureViewDimension::D1, 1),
+            webgpu_sys::GpuTextureDimension::N3d => (wgt::TextureViewDimension::D3, 1),
+            _ if layers == 1 => (wgt::TextureViewDimension::D2, 1),
+            _ => (wgt::TextureViewDimension::D2Array, layers),
+        };
+        let whole = desc.dimension.is_none_or(|d| d == dimension)
+            && desc
+                .format
+                .is_none_or(|f| map_texture_format(f) == self.inner.format())
+            && desc.aspect == wgt::TextureAspect::All
+            && (desc.base_mip_level, desc.base_array_layer) == (0, 0)
+            && desc.mip_level_count.is_none_or(|n| n == levels)
+            && desc.array_layer_count.is_none_or(|n| n == layers)
+            && desc.usage.is_none();
+
         WebTextureView {
             inner: view,
+            whole: whole.then(|| self.inner.clone()),
             uses: self.to_use(),
             ident: crate::cmp::Identifier::create(),
         }
